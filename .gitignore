@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.env
+.pytest_cache/
+.mypy_cache/
+
+# Model weights and local inference data
+*.pt
+*.onnx
+*.engine
+backend/data/
+data/
+
+# Frontend
+node_modules/
+dist/
+ 
+# Native research model assets and external source checkout
+*.pth
+*.pt
+*.onnx
+*.engine
+backend/models/
+backend/data/
+
+node_modules/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.sqlite3

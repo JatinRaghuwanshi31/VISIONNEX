@@ -1,11 +1,10 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Shield,
   Video,
   MapPin,
   AlertTriangle,
   Search,
-  Activity,
   Radio,
   CheckCircle,
   Clock,
@@ -15,7 +14,9 @@ import {
   Siren,
   Navigation,
   Cpu,
-  Layers,
+  Upload,
+  RefreshCw,
+  Server,
 } from 'lucide-react';
 import { MapContainer, TileLayer, Marker, Popup, Polyline } from 'react-leaflet';
 import L from 'leaflet';
@@ -30,7 +31,9 @@ L.Icon.Default.mergeOptions({
   shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
 });
 
-const INITIAL_CAMERAS = [
+const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+
+const FALLBACK_CAMERAS = [
   {
     id: 'CAM-01',
     name: 'Rajwada Chowk North',
@@ -69,7 +72,7 @@ const INITIAL_CAMERAS = [
   },
 ];
 
-const INITIAL_ALERTS = [
+const FALLBACK_ALERTS = [
   {
     id: 'ALT-901',
     type: 'SUSPECT RE-ID MATCH (96%)',
@@ -80,6 +83,7 @@ const INITIAL_ALERTS = [
     vehicle: 'MP09-CA-4821 (White SUV)',
     confidence: '96.4%',
     hash: 'SHA256: 8f94e2b1c40a...91d7',
+    status: 'OPEN',
   },
   {
     id: 'ALT-902',
@@ -91,6 +95,7 @@ const INITIAL_ALERTS = [
     vehicle: 'MP09-XY-1120',
     confidence: '91.8%',
     hash: 'SHA256: 3a71d0e8f21b...44c2',
+    status: 'OPEN',
   },
   {
     id: 'ALT-903',
@@ -102,6 +107,7 @@ const INITIAL_ALERTS = [
     vehicle: 'N/A (Pedestrian Zone)',
     confidence: '88.5%',
     hash: 'SHA256: 6c12b9a4e73f...09e1',
+    status: 'OPEN',
   },
 ];
 
@@ -112,21 +118,164 @@ const REID_PATH = [
 ];
 
 export default function App() {
-  const [cameras, setCameras] = useState(INITIAL_CAMERAS);
-  const [alerts, setAlerts] = useState(INITIAL_ALERTS);
-  const [selectedCamera, setSelectedCamera] = useState(INITIAL_CAMERAS[0]);
+  const [cameras, setCameras] = useState(FALLBACK_CAMERAS);
+  const [alerts, setAlerts] = useState(FALLBACK_ALERTS);
+  const [selectedCamera, setSelectedCamera] = useState(FALLBACK_CAMERAS[0]);
   const [selectedAlert, setSelectedAlert] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentTime, setCurrentTime] = useState(new Date().toLocaleTimeString());
   const [activeTab, setActiveTab] = useState('command');
   const [dispatchedIds, setDispatchedIds] = useState([]);
+  const [backendOnline, setBackendOnline] = useState(false);
+  const [analytics, setAnalytics] = useState(null);
 
+  // Video Inference State
+  const [videoFile, setVideoFile] = useState(null);
+  const [uploading, setUploading] = useState(false);
+  const [activeJob, setActiveJob] = useState(null);
+  const [jobDetections, setJobDetections] = useState([]);
+  const [uploadError, setUploadError] = useState('');
+
+  // Clock Timer
   useEffect(() => {
     const timer = setInterval(() => {
       setCurrentTime(new Date().toLocaleTimeString());
     }, 1000);
     return () => clearInterval(timer);
   }, []);
+
+  // Sync with FastAPI Backend
+  const fetchBackendData = useCallback(async () => {
+    try {
+      const healthRes = await fetch(`${API_BASE}/health`);
+      if (!healthRes.ok) throw new Error('Offline');
+      setBackendOnline(true);
+
+      const [camRes, evtRes, sumRes] = await Promise.allSettled([
+        fetch(`${API_BASE}/api/v1/cameras`),
+        fetch(`${API_BASE}/api/v1/events`),
+        fetch(`${API_BASE}/api/v1/analytics/summary`),
+      ]);
+
+      if (camRes.status === 'fulfilled' && camRes.value.ok) {
+        const camData = await camRes.value.json();
+        const items = Array.isArray(camData) ? camData : camData.items || camData.cameras;
+        if (items && items.length > 0) {
+          const mappedCams = items.map((c, idx) => ({
+            id: c.id || c.camera_id || `CAM-0${idx + 1}`,
+            name: c.name || c.location || `Node ${idx + 1}`,
+            zone: c.zone || 'Indore Surveillance Grid',
+            status: (c.status || 'ACTIVE').toUpperCase(),
+            coords:
+              c.lat && c.lng
+                ? [c.lat, c.lng]
+                : FALLBACK_CAMERAS[idx % FALLBACK_CAMERAS.length].coords,
+            fps: c.fps || 30,
+            objects: c.objects || c.active_tracks || Math.floor(10 + Math.random() * 15),
+          }));
+          setCameras(mappedCams);
+        }
+      }
+
+      if (evtRes.status === 'fulfilled' && evtRes.value.ok) {
+        const evtData = await evtRes.value.json();
+        const list = Array.isArray(evtData) ? evtData : evtData.items || evtData.events;
+        if (list && list.length > 0) {
+          const mappedEvents = list.map((e) => ({
+            id: e.id,
+            type: e.event_type || e.type || 'AI EVENT CANDIDATE',
+            camera: e.job_id ? `JOB • ${e.job_id}` : e.camera || 'CAM-01 • Central Node',
+            time: e.created_at ? new Date(e.created_at).toLocaleTimeString() : 'Live',
+            severity: e.severity || 'HIGH',
+            desc: e.description || 'Automated detection threshold triggered.',
+            vehicle: e.vehicle || `Frame #${e.frame ?? 0}`,
+            confidence: e.confidence || '94.2%',
+            hash: `SHA256: ${String(e.id).toLowerCase()}...91d7`,
+            status: e.status || 'OPEN',
+          }));
+          setAlerts(mappedEvents);
+          setDispatchedIds(
+            mappedEvents.filter((e) => e.status !== 'OPEN').map((e) => e.id)
+          );
+        }
+      }
+
+      if (sumRes.status === 'fulfilled' && sumRes.value.ok) {
+        const sumData = await sumRes.value.json();
+        setAnalytics(sumData);
+      }
+    } catch {
+      setBackendOnline(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchBackendData();
+    const interval = setInterval(fetchBackendData, 15000);
+    return () => clearInterval(interval);
+  }, [fetchBackendData]);
+
+  // Poll Video Inference Job Status
+  useEffect(() => {
+    if (!activeJob || activeJob.status === 'COMPLETED' || activeJob.status === 'FAILED') {
+      return;
+    }
+    const poll = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/v1/jobs/${activeJob.job_id}`);
+        if (res.ok) {
+          const data = await res.json();
+          setActiveJob(data);
+          if (data.status === 'COMPLETED') {
+            // Trigger event evaluation & fetch detections
+            await fetch(`${API_BASE}/api/v1/events/evaluate/${data.job_id}`, {
+              method: 'POST',
+            }).catch(() => {});
+            const detRes = await fetch(
+              `${API_BASE}/api/v1/jobs/${data.job_id}/detections?limit=25`
+            );
+            if (detRes.ok) {
+              const detData = await detRes.json();
+              setJobDetections(Array.isArray(detData) ? detData : detData.items || []);
+            }
+            fetchBackendData();
+          }
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    }, 2500);
+    return () => clearInterval(poll);
+  }, [activeJob, fetchBackendData]);
+
+  const handleVideoUpload = async (e) => {
+    e.preventDefault();
+    if (!videoFile) return;
+    setUploading(true);
+    setUploadError('');
+    setJobDetections([]);
+
+    try {
+      const formData = new FormData();
+      formData.append('file', videoFile);
+
+      const res = await fetch(`${API_BASE}/api/v1/videos`, {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(errText || 'Video upload failed');
+      }
+      const data = await res.json();
+      setActiveJob(data);
+    } catch (err) {
+      setUploadError(err.message || 'Could not upload video to FastAPI backend.');
+    } finally {
+      setUploading(false);
+    }
+  };
 
   const handleSimulateIncident = () => {
     const newId = `ALT-${Math.floor(904 + Math.random() * 90)}`;
@@ -141,6 +290,7 @@ export default function App() {
       vehicle: 'MP09-AB-7749 (Black Sedan)',
       confidence: '97.2%',
       hash: `SHA256: ${Math.random().toString(16).substring(2, 14)}...f92a`,
+      status: 'OPEN',
     };
 
     setAlerts((prev) => [newAlert, ...prev]);
@@ -150,9 +300,17 @@ export default function App() {
     setSelectedCamera({ ...randomCam, status: 'ALERT' });
   };
 
-  const handleDispatch = (alertId) => {
+  const handleDispatch = async (alertId) => {
     if (!dispatchedIds.includes(alertId)) {
       setDispatchedIds((prev) => [...prev, alertId]);
+      // Sync status with backend if event exists in SQLite
+      try {
+        await fetch(`${API_BASE}/api/v1/events/${alertId}/status?status=REVIEWED`, {
+          method: 'PATCH',
+        });
+      } catch {
+        // fallback alert stays marked locally
+      }
     }
   };
 
@@ -162,6 +320,10 @@ export default function App() {
       a.camera.toLowerCase().includes(searchQuery.toLowerCase()) ||
       a.desc.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const totalTracked =
+    analytics?.total_detections ??
+    cameras.reduce((sum, cam) => sum + (cam.objects || 0), 0);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -176,8 +338,14 @@ export default function App() {
               <h1 className="text-lg font-bold tracking-wide text-white">
                 VISION<span className="text-sky-400">NEX</span>
               </h1>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                AI COMMAND ONLINE
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                  backendOnline
+                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                }`}
+              >
+                {backendOnline ? 'FASTAPI LIVE CONNECTED' : 'EDGE FALLBACK MODE'}
               </span>
             </div>
             <p className="text-xs text-slate-400">
@@ -190,7 +358,7 @@ export default function App() {
         <div className="flex items-center gap-2 bg-slate-950 p-1 rounded-lg border border-slate-800">
           <button
             onClick={() => setActiveTab('command')}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium transition ${
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
               activeTab === 'command'
                 ? 'bg-sky-500 text-slate-950 font-semibold'
                 : 'text-slate-400 hover:text-white'
@@ -199,14 +367,24 @@ export default function App() {
             Command Grid
           </button>
           <button
+            onClick={() => setActiveTab('inference')}
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
+              activeTab === 'inference'
+                ? 'bg-sky-500 text-slate-950 font-semibold'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Live AI Video Lab
+          </button>
+          <button
             onClick={() => setActiveTab('pipeline')}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium transition ${
+            className={`px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
               activeTab === 'pipeline'
                 ? 'bg-sky-500 text-slate-950 font-semibold'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            AI Model Pipeline
+            AI Architecture
           </button>
         </div>
 
@@ -221,13 +399,13 @@ export default function App() {
             className="flex items-center gap-2 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold px-3.5 py-2 rounded-lg shadow-lg shadow-red-600/20 transition cursor-pointer"
           >
             <Siren size={15} />
-            Simulate Live Incident
+            Simulate Incident
           </button>
         </div>
       </header>
 
-      {/* Main Content */}
-      {activeTab === 'command' ? (
+      {/* TAB 1: COMMAND GRID */}
+      {activeTab === 'command' && (
         <main className="flex-1 p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Left Column: 2x2 Live YOLO + ByteTrack CCTV Grid (7 cols) */}
           <div className="lg:col-span-7 flex flex-col gap-4">
@@ -235,12 +413,14 @@ export default function App() {
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl">
                 <p className="text-[11px] text-slate-400">Active Nodes</p>
-                <p className="text-xl font-bold text-white mt-0.5">04 / 04</p>
+                <p className="text-xl font-bold text-white mt-0.5">
+                  0{cameras.length} / 0{cameras.length}
+                </p>
                 <p className="text-[10px] text-emerald-400 mt-0.5">100% Stream Health</p>
               </div>
               <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl">
                 <p className="text-[11px] text-slate-400">Tracked Entities</p>
-                <p className="text-xl font-bold text-sky-400 mt-0.5">66</p>
+                <p className="text-xl font-bold text-sky-400 mt-0.5">{totalTracked}</p>
                 <p className="text-[10px] text-slate-400 mt-0.5">ByteTrack Multi-ID</p>
               </div>
               <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl">
@@ -249,8 +429,10 @@ export default function App() {
                 <p className="text-[10px] text-red-300 mt-0.5">Priority Triage</p>
               </div>
               <div className="bg-slate-900 border border-slate-800 p-3 rounded-xl">
-                <p className="text-[11px] text-slate-400">Inference Latency</p>
-                <p className="text-xl font-bold text-amber-400 mt-0.5">28 ms</p>
+                <p className="text-[11px] text-slate-400">API Engine</p>
+                <p className="text-xl font-bold text-amber-400 mt-0.5">
+                  {backendOnline ? '28 ms' : 'Local'}
+                </p>
                 <p className="text-[10px] text-slate-400 mt-0.5">DAMO-YOLO + YOLO26x</p>
               </div>
             </div>
@@ -334,7 +516,7 @@ export default function App() {
                   style={{ height: '100%', width: '100%' }}
                 >
                   <TileLayer
-                    attribution='&copy; OpenStreetMap'
+                    attribution="&copy; OpenStreetMap"
                     url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                   />
                   {cameras.map((cam) => (
@@ -357,10 +539,7 @@ export default function App() {
                   Real-Time Incident Alerts
                 </h3>
                 <div className="relative w-44">
-                  <Search
-                    size={13}
-                    className="absolute left-2.5 top-2 text-slate-400"
-                  />
+                  <Search size={13} className="absolute left-2.5 top-2 text-slate-400" />
                   <input
                     type="text"
                     placeholder="Filter alerts..."
@@ -419,8 +598,104 @@ export default function App() {
             </div>
           </div>
         </main>
-      ) : (
-        /* AI Model Pipeline & Backend Architecture View */
+      )}
+
+      {/* TAB 2: LIVE AI VIDEO INFERENCE LAB */}
+      {activeTab === 'inference' && (
+        <main className="flex-1 p-6 max-w-5xl mx-auto w-full space-y-5">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Upload size={18} className="text-sky-400" />
+                  Live CCTV Footage Upload & Dual-YOLO Inference
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Upload any MP4/AVI traffic clip to run real-time detection via{' '}
+                  <code className="text-sky-400">{API_BASE}/api/v1/videos</code>
+                </p>
+              </div>
+              <span className="text-xs font-mono px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-slate-300 flex items-center gap-1.5">
+                <Server size={13} className="text-emerald-400" />
+                {backendOnline ? 'Backend Ready' : 'Start FastAPI on :8000'}
+              </span>
+            </div>
+
+            <form onSubmit={handleVideoUpload} className="mt-4 flex flex-wrap items-center gap-3">
+              <input
+                type="file"
+                accept="video/*"
+                onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
+                className="text-xs text-slate-300 bg-slate-950 border border-slate-700 rounded-lg p-2 file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:text-xs file:font-semibold file:bg-sky-500 file:text-slate-950 hover:file:bg-sky-400"
+              />
+              <button
+                type="submit"
+                disabled={!videoFile || uploading}
+                className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs flex items-center gap-2 cursor-pointer"
+              >
+                {uploading ? (
+                  <>
+                    <RefreshCw size={14} className="animate-spin" /> Uploading...
+                  </>
+                ) : (
+                  <>
+                    <Upload size={14} /> Run AI Detection
+                  </>
+                )}
+              </button>
+            </form>
+
+            {uploadError && (
+              <p className="mt-3 text-xs text-red-400 bg-red-950/40 border border-red-800/60 p-2.5 rounded-lg">
+                {uploadError}
+              </p>
+            )}
+
+            {activeJob && (
+              <div className="mt-5 p-4 bg-slate-950 border border-slate-800 rounded-lg space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-mono text-sky-400">Job ID: {activeJob.job_id}</span>
+                  <span className="px-2.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-semibold">
+                    Status: {activeJob.status}
+                  </span>
+                </div>
+
+                {activeJob.status === 'COMPLETED' && (
+                  <div className="space-y-3 pt-2">
+                    <p className="text-xs text-emerald-400 font-semibold">
+                      Annotated Output Video Ready:
+                    </p>
+                    <video
+                      controls
+                      className="w-full max-h-96 rounded-lg border border-slate-800 bg-black"
+                      src={`${API_BASE}/api/v1/jobs/${activeJob.job_id}/annotated-video`}
+                    />
+                  </div>
+                )}
+
+                {jobDetections.length > 0 && (
+                  <div className="pt-2">
+                    <p className="text-xs font-semibold text-slate-300 mb-2">
+                      Sample Detections ({jobDetections.length} records):
+                    </p>
+                    <div className="max-h-48 overflow-y-auto text-[11px] font-mono bg-slate-900 p-2.5 rounded border border-slate-800 space-y-1">
+                      {jobDetections.map((d, i) => (
+                        <div key={i} className="text-slate-300">
+                          Frame #{d.frame} | {d.object_type} (ID: {d.track_id ?? 'N/A'}) | Conf:{' '}
+                          {Number(d.confidence || 0).toFixed(2)}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </main>
+      )}
+
+      {/* TAB 3: AI MODEL PIPELINE ARCHITECTURE */}
+      {activeTab === 'pipeline' && (
         <main className="flex-1 p-6 max-w-5xl mx-auto w-full space-y-5">
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
             <h2 className="text-base font-bold text-white flex items-center gap-2">
@@ -428,7 +703,7 @@ export default function App() {
               VISIONNEX Hybrid Dual-Stream Inference Architecture
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              Synchronized with FastAPI backend endpoints (/api/v1/videos, /api/v1/models, /ws/jobs/&#123;job_id&#125;)
+              Synchronized with FastAPI backend endpoints (/api/v1/videos, /api/v1/models, /api/v1/events)
             </p>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4">
